@@ -2215,11 +2215,49 @@ window.addEventListener('load', function(){
                 pdf.setFillColor(255,255,255);pdf.rect(0,0,210,297,'F');
             } else throw new Error('PDF generator is not loaded');
             pdf.addImage(canvas.toDataURL('image/jpeg',.92),'JPEG',0,0,210,297,undefined,'FAST');
-            const blob=pdf.output('blob');
-            const url=URL.createObjectURL(blob);
-            viewer.location.replace(url);
-            // Keep the URL alive for the print/share sheet on mobile.
-            setTimeout(()=>URL.revokeObjectURL(url),300000);
+            // A bare blob: URL has no file name. On iOS Safari this can be
+            // saved as "unknown" (sometimes with an image extension) even though
+            // the contents are a PDF. Keep a named PDF File in a dedicated viewer
+            // and offer an explicit user-gesture Share / Save PDF action.
+            const pdfBlob=new Blob([pdf.output('arraybuffer')],{type:'application/pdf'});
+            const pdfName=(kind==='do'?deliveryOrderFileBase():currentDocumentFileBase())+'.pdf';
+            const pdfFile=new File([pdfBlob],pdfName,{type:'application/pdf'});
+            const url=URL.createObjectURL(pdfFile);
+            const page=viewer.document;
+            page.title=pdfName;
+            page.body.replaceChildren();
+            page.body.style.cssText='margin:0;background:#e9eef4;font:14px system-ui,-apple-system,sans-serif;color:#163954;';
+            const toolbar=page.createElement('div');
+            toolbar.style.cssText='position:sticky;top:0;z-index:10;background:#0b3556;color:white;padding:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;';
+            const label=page.createElement('strong');label.style.cssText='font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;flex:1;';label.textContent=pdfName;
+            const share=page.createElement('button');share.type='button';share.textContent='Save / Share PDF';
+            share.style.cssText='border:0;border-radius:7px;padding:11px 13px;background:#17a569;color:white;font-weight:800;cursor:pointer;';
+            const download=page.createElement('a');download.textContent='Download PDF';download.href=url;download.download=pdfName;
+            download.style.cssText='border-radius:7px;padding:11px;background:#e7f1fa;color:#103d68;font-weight:800;text-decoration:none;';
+            const open=page.createElement('a');open.textContent='Open PDF';open.href=url;open.target='_self';
+            open.style.cssText='border-radius:7px;padding:11px;background:#1e5c8b;color:white;text-decoration:none;';
+            const note=page.createElement('div');note.style.cssText='font-size:11px;padding:7px 12px;color:#32516d;';
+            note.textContent='For iPhone: tap Save / Share PDF, then choose Save to Files or Print. This is a PDF, not a JPG.';
+            share.addEventListener('click',async()=>{
+                try{
+                    if(typeof viewer.navigator.share==='function' && (!viewer.navigator.canShare || viewer.navigator.canShare({files:[pdfFile]}))){
+                        await viewer.navigator.share({files:[pdfFile],title:pdfName});
+                        return;
+                    }
+                    download.click();
+                    note.textContent='If Download does not show a filename, use Open PDF, then Share → Save to Files.';
+                }catch(err){
+                    if(err?.name==='AbortError')return;
+                    console.warn('PDF share failed',err);
+                    note.textContent='Sharing is unavailable. Try Download PDF or Open PDF → Share → Save to Files.';
+                }
+            });
+            toolbar.append(label,share,download,open);
+            const frame=page.createElement('iframe');frame.title=pdfName;frame.src=url;
+            frame.style.cssText='display:block;border:0;width:100%;height:calc(100dvh - 115px);background:white;';
+            page.body.append(toolbar,note,frame);
+            // Keep this local object URL valid while the PDF tab is open.
+            viewer.addEventListener('pagehide',()=>URL.revokeObjectURL(url),{once:true});
         }catch(error){
             console.error('Mobile A4 PDF print failed:',error);
             try{viewer.close();}catch(e){}
