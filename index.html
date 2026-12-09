@@ -2116,6 +2116,22 @@ window.addEventListener('load', function(){
         }));
     }
 
+    // R7: Render using the bundled html2pdf worker when standalone html2canvas
+    // cannot be loaded (for example iOS Safari with a blocked CDN). Both are
+    // the same underlying html2canvas renderer; no network call is required.
+    async function sfwRenderOfflineCanvas(element, options){
+        if(typeof window.html2canvas==='function')return await window.html2canvas(element,options);
+        if(typeof window.html2pdf==='function'){
+            const worker=window.html2pdf().set({
+                html2canvas:options,
+                pagebreak:{mode:[]}
+            }).from(element);
+            const canvas=await worker.toCanvas().get('canvas');
+            if(canvas&&canvas.width>0&&canvas.height>0)return canvas;
+        }
+        throw new Error('Local image renderer is unavailable. Reload the page and try again.');
+    }
+
     // Mobile print is generated as one A4 page rather than Safari's paginated DOM.
     // All layout values are in the 210 x 297 mm document coordinate system.
     async function sfwRenderSingleA4Canvas(kind) {
@@ -2131,8 +2147,6 @@ window.addEventListener('load', function(){
         host.style.cssText='position:fixed;top:0;left:-14000px;z-index:-1;pointer-events:none;width:297mm;overflow:visible;background:white;';
         document.body.append(host);
         try {
-            const render=window.html2canvas;
-            if(typeof render!=='function')throw new Error('Image renderer not loaded. Check network and retry.');
             if(kind==='do'){
                 const sources=['do-pdf-area','do-pdf-area-2'];
                 for(let i=0;i<2;i++){
@@ -2153,7 +2167,7 @@ window.addEventListener('load', function(){
                     });
                     host.append(sheet);
                     await sfwWaitExportImages(sheet);
-                    const image=await render(sheet,{scale,useCORS:true,backgroundColor:'#fff',scrollX:0,scrollY:0,logging:false});
+                    const image=await sfwRenderOfflineCanvas(sheet,{scale,useCORS:true,backgroundColor:'#fff',scrollX:0,scrollY:0,logging:false});
                     const top=Math.round(height*i/2),bottom=Math.round(height*(i+1)/2);
                     ctx.drawImage(image,0,0,image.width,image.height,0,top,width,bottom-top);
                 }
@@ -2166,7 +2180,7 @@ window.addEventListener('load', function(){
                 sheet.style.cssText='position:relative!important;left:0!important;top:0!important;display:flex!important;flex-direction:column!important;width:210mm!important;height:297mm!important;min-width:210mm!important;max-width:210mm!important;min-height:297mm!important;max-height:297mm!important;margin:0!important;padding:0!important;transform:none!important;zoom:1!important;box-sizing:border-box!important;overflow:hidden!important;box-shadow:none!important;background:white!important;-webkit-text-size-adjust:none!important;';
                 host.append(sheet);
                 await sfwWaitExportImages(sheet);
-                const image=await render(sheet,{scale,useCORS:true,backgroundColor:'#fff',scrollX:0,scrollY:0,logging:false});
+                const image=await sfwRenderOfflineCanvas(sheet,{scale,useCORS:true,backgroundColor:'#fff',scrollX:0,scrollY:0,logging:false});
                 ctx.drawImage(image,0,0,image.width,image.height,0,0,width,height);
             }
             return result;
