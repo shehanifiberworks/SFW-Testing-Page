@@ -2094,6 +2094,14 @@ window.addEventListener('load', function(){
         return cleanup;
     }
     function sfwPrintIsolated(kind) {
+        // Safari's native window.print() fragments positioned A4 content into two
+        // pages. For phones only, create a *single-page A4 PDF* using the same
+        // complete sheet source, then open the PDF for the iOS/Android Print dialog.
+        // This also keeps the footer, signature and QR on the first page.
+        if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+            sfwOpenMobileA4Pdf(kind);
+            return;
+        }
         let cleanup;
         try { cleanup=sfwBuildPrintPaper(kind); }
         catch(e){ console.error('Print preparation failed',e);showCustomAlert('Unable to prepare A4 print sheet.','Print Error'); return; }
@@ -2106,6 +2114,103 @@ window.addEventListener('load', function(){
             try {window.print();}
             catch(e){restore();console.error(e);showCustomAlert('Print could not be started.','Print Error');}
         }));
+    }
+
+    // Mobile print is generated as one A4 page rather than Safari's paginated DOM.
+    // All layout values are in the 210 x 297 mm document coordinate system.
+    async function sfwRenderSingleA4Canvas(kind) {
+        const mobile=/iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+        const scale=mobile?1.35:1.8;
+        const width=Math.round(210/25.4*96*scale);
+        const height=Math.round(297/25.4*96*scale);
+        const result=document.createElement('canvas');result.width=width;result.height=height;
+        const ctx=result.getContext('2d');
+        if(!ctx)throw new Error('Canvas unavailable on this device');
+        ctx.fillStyle='#fff';ctx.fillRect(0,0,width,height);
+        const host=document.createElement('div');
+        host.style.cssText='position:fixed;top:0;left:-14000px;z-index:-1;pointer-events:none;width:297mm;overflow:visible;background:white;';
+        document.body.append(host);
+        try {
+            const render=window.html2canvas;
+            if(typeof render!=='function')throw new Error('Image renderer not loaded. Check network and retry.');
+            if(kind==='do'){
+                const sources=['do-pdf-area','do-pdf-area-2'];
+                for(let i=0;i<2;i++){
+                    const source=document.getElementById(sources[i]);
+                    if(!source)throw new Error('Delivery Order content is missing');
+                    host.replaceChildren();
+                    const sheet=source.cloneNode(true);
+                    sheet.querySelectorAll('.do-actions').forEach(e=>e.remove());
+                    sheet.removeAttribute('id');
+                    sheet.classList.add('sfw-mobile-export-do');
+                    sheet.style.cssText='position:relative!important;left:0!important;top:0!important;display:flex!important;width:297mm!important;height:210mm!important;min-width:297mm!important;max-width:297mm!important;min-height:210mm!important;max-height:210mm!important;margin:0!important;padding:0!important;transform:none!important;zoom:1!important;border:0!important;box-shadow:none!important;overflow:hidden!important;background:white!important;-webkit-text-size-adjust:none!important;text-size-adjust:none!important;';
+                    sheet.querySelectorAll('.do-overlay').forEach(el=>{
+                        el.style.setProperty('-webkit-text-size-adjust','none','important');
+                        el.style.setProperty('text-size-adjust','none','important');
+                        el.style.setProperty('white-space','nowrap','important');
+                        el.style.setProperty('overflow','hidden','important');
+                        el.style.setProperty('text-overflow','clip','important');
+                    });
+                    host.append(sheet);
+                    await sfwWaitExportImages(sheet);
+                    const image=await render(sheet,{scale,useCORS:true,backgroundColor:'#fff',scrollX:0,scrollY:0,logging:false});
+                    const top=Math.round(height*i/2),bottom=Math.round(height*(i+1)/2);
+                    ctx.drawImage(image,0,0,image.width,image.height,0,top,width,bottom-top);
+                }
+            } else {
+                host.style.width='210mm';
+                const source=document.querySelector('.preview-container');
+                if(!source)throw new Error('Quotation / Invoice sheet is missing');
+                const sheet=source.cloneNode(true);sheet.removeAttribute('id');
+                sheet.querySelectorAll('[contenteditable]').forEach(el=>el.removeAttribute('contenteditable'));
+                sheet.style.cssText='position:relative!important;left:0!important;top:0!important;display:flex!important;flex-direction:column!important;width:210mm!important;height:297mm!important;min-width:210mm!important;max-width:210mm!important;min-height:297mm!important;max-height:297mm!important;margin:0!important;padding:0!important;transform:none!important;zoom:1!important;box-sizing:border-box!important;overflow:hidden!important;box-shadow:none!important;background:white!important;-webkit-text-size-adjust:none!important;';
+                host.append(sheet);
+                await sfwWaitExportImages(sheet);
+                const image=await render(sheet,{scale,useCORS:true,backgroundColor:'#fff',scrollX:0,scrollY:0,logging:false});
+                ctx.drawImage(image,0,0,image.width,image.height,0,0,width,height);
+            }
+            return result;
+        } finally {host.remove();}
+    }
+    async function sfwWaitExportImages(root){
+        await Promise.all(Array.from(root.querySelectorAll('img')).map(async img=>{
+            if(!img.getAttribute('src'))return;
+            if(typeof img.decode==='function'){try{await img.decode();}catch(e){}}
+            else if(!img.complete)await new Promise(resolve=>{img.onload=resolve;img.onerror=resolve;});
+        }));
+    }
+    async function sfwOpenMobileA4Pdf(kind){
+        // Open immediately in the user gesture; otherwise iOS popup blocking
+        // prevents opening the generated PDF after asynchronous image rendering.
+        const viewer=window.open('','_blank');
+        if(!viewer){showCustomAlert('Allow pop-ups to view the single-page A4 PDF.','Print',6000);return;}
+        viewer.document.write('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="font:16px system-ui;padding:24px">Preparing A4 print preview…</body></html>');
+        try{
+            const canvas=await sfwRenderSingleA4Canvas(kind);
+            const PDF=window.jspdf?.jsPDF||window.jsPDF;
+            let pdf;
+            if (PDF) pdf=new PDF({orientation:'portrait',unit:'mm',format:'a4',compress:true});
+            else if (typeof window.html2pdf==='function') {
+                // html2pdf bundles jsPDF even when no global jsPDF is exported.
+                // Use its PDF instance, then replace any automatically paginated
+                // content with exactly one full A4 rasterized document.
+                const worker=window.html2pdf().set({margin:0,jsPDF:{orientation:'portrait',unit:'mm',format:'a4',compress:true},html2canvas:{scale:1,backgroundColor:'#fff'},pagebreak:{mode:[]}}).from(canvas);
+                pdf=await worker.toPdf().get('pdf');
+                while(pdf.getNumberOfPages()>1)pdf.deletePage(pdf.getNumberOfPages());
+                pdf.setPage(1);
+                pdf.setFillColor(255,255,255);pdf.rect(0,0,210,297,'F');
+            } else throw new Error('PDF generator is not loaded');
+            pdf.addImage(canvas.toDataURL('image/jpeg',.92),'JPEG',0,0,210,297,undefined,'FAST');
+            const blob=pdf.output('blob');
+            const url=URL.createObjectURL(blob);
+            viewer.location.replace(url);
+            // Keep the URL alive for the print/share sheet on mobile.
+            setTimeout(()=>URL.revokeObjectURL(url),300000);
+        }catch(error){
+            console.error('Mobile A4 PDF print failed:',error);
+            try{viewer.close();}catch(e){}
+            showCustomAlert('Could not prepare a single-page A4 PDF: '+String(error?.message||error).slice(0,140),'Print Error',7000);
+        }
     }
 
     function triggerPDF() {
@@ -2155,6 +2260,16 @@ window.addEventListener('load', function(){
 
     async function downloadCurrentDocumentJPG() {
         saveDraftAuto();
+        if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+            try {
+                const canvas=await sfwRenderSingleA4Canvas('quote');
+                await sfwDownloadJpgBlob(await sfwCanvasBlob(canvas),currentDocumentFileBase()+'.jpg');
+            } catch(error) {
+                console.error('Mobile A4 JPG save failed',error);
+                showCustomAlert('JPG save failed: '+String(error?.message||error).slice(0,140),'Save Error',7000);
+            }
+            return;
+        }
         const preview = document.querySelector('.preview-container');
         if (!preview) {
             showCustomAlert('The Quotation / Invoice preview is missing.', 'Save Error');
@@ -2237,6 +2352,17 @@ window.addEventListener('load', function(){
     }
 
     async function downloadDoJPG() {
+        if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
+            try {
+                const canvas=await sfwRenderSingleA4Canvas('do');
+                const blob=await sfwCanvasBlob(canvas);
+                await sfwDownloadJpgBlob(blob,deliveryOrderFileBase()+'.jpg');
+            } catch(error) {
+                console.error('Mobile DO JPG save failed:',error);
+                showCustomAlert('D.O. JPG save failed: '+String(error?.message||error).slice(0,140),'Save Error',7000);
+            }
+            return;
+        }
         // Render each complete landscape DO sheet independently. Rendering an A4
         // container with two CSS-scaled sheets used to crop/clip at some zooms.
         const filename = deliveryOrderFileBase() + '.jpg';
@@ -3423,8 +3549,13 @@ Current No: ${data.qno||'—'} · RD: ${data.rdno||'—'}
 Number check: ${sameNo?'Same number — update this original on Save':'Changed number — validate duplicates before Save'}.
 
 Until you confirm, changes remain ONLY in the separate Edit Draft. Save will replace this original record after password verification.`;
-            if(!(await sfwThemeConfirm('Save changes to existing document?',message,'Verify & Save')))return false;
-            if (!(await window.SFWAuth?.verifyForSavedDocument?.())) return false;
+            // The PIN authorization dialog already explains that the existing saved record
+            // will be replaced. Avoid a second, confusing confirmation on mobile.
+            if (typeof window.SFWAuth?.verifyForSavedDocument !== 'function') {
+                showCustomAlert('Security verification is still loading. Please retry Save.','Save Not Completed',5500);
+                return false;
+            }
+            if (!(await window.SFWAuth.verifyForSavedDocument())) return false;
         }
         // Retain a stable identifier when editing an existing saved or unsaved document.
         // A newly created document must never assume another saved document's key.
@@ -3471,6 +3602,7 @@ Until you confirm, changes remain ONLY in the separate Edit Draft. Save will rep
             saveAllFormState();
         } catch (error) {
             console.warn('Could not save the draft in this browser:', error);
+            if (cloud) showCustomAlert('Local Save failed: '+String(error?.name==='QuotaExceededError'?'Browser storage is full. Export a backup before proceeding.':error?.message||error).slice(0,150),'Save Failed',8500);
             return false;
         }
         if (cloud) {
