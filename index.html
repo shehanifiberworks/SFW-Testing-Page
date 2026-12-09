@@ -2048,17 +2048,69 @@ window.addEventListener('load', function(){
         if(inDate && !inDate.value) inDate.value = `${yyyy}-${mm}-${dd}`;
     }
 
-    function triggerPDF() {        
+    // Mobile/desktop print isolation: a single fixed A4 paper is printed, never the editor.
+    // This avoids Safari printing the underlying quotation when a D.O. modal is open.
+    let sfwPrintCleanup = null;
+    function sfwBuildPrintPaper(kind) {
+        if (sfwPrintCleanup) sfwPrintCleanup();
+        const host=document.createElement('div');
+        host.id='sfw-print-host';
+        host.setAttribute('aria-hidden','true');
+        const page=document.createElement('div');
+        page.className='sfw-print-paper';
+        host.appendChild(page);
+        if (kind==='do') {
+            ['do-pdf-area','do-pdf-area-2'].forEach(id=>{
+                const source=document.getElementById(id);
+                if (!source) throw new Error('Delivery sheet not found: '+id);
+                const frame=document.createElement('div');frame.className='sfw-print-do-frame';
+                const sheet=source.cloneNode(true);
+                sheet.removeAttribute('id');
+                sheet.querySelectorAll('.do-actions').forEach(n=>n.remove());
+                sheet.classList.add('sfw-print-do-sheet');
+                sheet.style.cssText='position:absolute!important;top:0!important;left:0!important;display:flex!important;width:297mm!important;height:210mm!important;min-width:297mm!important;min-height:210mm!important;max-width:none!important;max-height:none!important;overflow:hidden!important;transform:scale(.6835)!important;transform-origin:top left!important;zoom:1!important;padding:0!important;margin:0!important;border:0!important;box-shadow:none!important;background:white!important;';
+                frame.appendChild(sheet);page.appendChild(frame);
+            });
+        } else {
+            const source=document.querySelector('.preview-container');
+            if (!source) throw new Error('Quotation / Invoice sheet not found');
+            const sheet=source.cloneNode(true);
+            sheet.removeAttribute('id');sheet.classList.add('sfw-print-quote-sheet');
+            sheet.style.cssText='position:absolute!important;top:0!important;left:0!important;display:flex!important;width:210mm!important;height:297mm!important;min-width:210mm!important;min-height:297mm!important;max-width:none!important;max-height:none!important;overflow:hidden!important;transform:scale(.965)!important;transform-origin:top left!important;zoom:1!important;margin:0!important;border:0!important;box-shadow:none!important;background:white!important;';
+            sheet.querySelectorAll('[contenteditable]').forEach(n=>n.removeAttribute('contenteditable'));
+            page.appendChild(sheet);
+        }
+        document.body.appendChild(host);
+        document.body.classList.add('sfw-isolated-print');
+        let clean=false;
+        const cleanup=()=>{
+            if(clean)return;clean=true;
+            document.body.classList.remove('sfw-isolated-print');
+            host.remove();window.removeEventListener('afterprint',cleanup);
+            if(sfwPrintCleanup===cleanup)sfwPrintCleanup=null;
+        };
+        sfwPrintCleanup=cleanup;
+        window.addEventListener('afterprint',cleanup,{once:true});
+        return cleanup;
+    }
+    function sfwPrintIsolated(kind) {
+        let cleanup;
+        try { cleanup=sfwBuildPrintPaper(kind); }
+        catch(e){ console.error('Print preparation failed',e);showCustomAlert('Unable to prepare A4 print sheet.','Print Error'); return; }
+        const oldTitle=document.title;
+        document.title=kind==='do'?deliveryOrderFileBase():currentDocumentFileBase();
+        const restore=()=>{document.title=oldTitle;cleanup();};
+        window.addEventListener('afterprint',()=>{document.title=oldTitle;},{once:true});
+        // Keep the print DOM mounted while iOS prepares its print preview.
+        requestAnimationFrame(()=>requestAnimationFrame(()=>{
+            try {window.print();}
+            catch(e){restore();console.error(e);showCustomAlert('Print could not be started.','Print Error');}
+        }));
+    }
+
+    function triggerPDF() {
         saveDraftAuto();
-        const rd = getVal('in-rdno') || "No-RD";
-        const subject = getVal('in-subject') || "No-Subject";
-        const rawDate = getVal('in-date');
-        const dateStr = rawDate ? formatDate(rawDate).replace(/\//g, "-") : "No-Date";
-        const qno = getVal('in-qno') || "No-Quotation";
-        const docLabel = currentDocType === 'INVOICE' ? 'Invoice' : 'Quotation';
-        document.title = `${docLabel} No ${qno} - RD ${rd} - ${subject} (${dateStr})`;
-        window.print();
-        setTimeout(() => { document.title = defaultTitle; }, 1000);
+        sfwPrintIsolated('quote');
     }
 
     function sanitizeFilenamePart(value, fallback = 'NA') {
@@ -2080,6 +2132,27 @@ window.addEventListener('load', function(){
         return `${docLabel} No ${qno} - RD ${rd} - ${subject} (${dateStr})`;
     }
 
+    async function sfwCanvasBlob(canvas) {
+        const blob=await new Promise(resolve=>{
+            try { if(canvas.toBlob)canvas.toBlob(resolve,'image/jpeg',.94); else resolve(null); }
+            catch(e){ resolve(null); }
+        });
+        if(blob?.size) return blob;
+        const data=canvas.toDataURL('image/jpeg',.92);
+        const response=await fetch(data);
+        return response.blob();
+    }
+    async function sfwDownloadJpgBlob(blob,filename) {
+        if(!blob||!blob.size)throw new Error('JPEG conversion failed');
+        const url=URL.createObjectURL(blob);
+        try {
+            const link=document.createElement('a');
+            link.href=url;link.download=filename;
+            link.style.display='none';document.body.appendChild(link);
+            link.click();link.remove();
+        } finally {setTimeout(()=>URL.revokeObjectURL(url),60000);}
+    }
+
     async function downloadCurrentDocumentJPG() {
         saveDraftAuto();
         const preview = document.querySelector('.preview-container');
@@ -2088,7 +2161,7 @@ window.addEventListener('load', function(){
             return;
         }
         const host = document.createElement('div');
-        host.style.cssText = 'position:fixed;left:-10000px;top:0;width:210mm;height:297mm;overflow:hidden;pointer-events:none;background:#fff;z-index:-1;';
+        host.style.cssText = 'position:fixed;left:-12000px;top:0;width:210mm;height:297mm;min-width:210mm;overflow:hidden;pointer-events:none;background:#fff;z-index:-1;';
         document.body.appendChild(host);
         try {
             const clone = preview.cloneNode(true);
@@ -2106,7 +2179,7 @@ window.addEventListener('load', function(){
 
             let canvas = null;
             let firstError = null;
-            const renderOptions = {scale: 2, useCORS: true, allowTaint: false, backgroundColor: '#ffffff', logging: false, scrollX: 0, scrollY: 0};
+            const renderOptions = {scale: /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? 1.25 : 2, useCORS: true, allowTaint: false, backgroundColor: '#ffffff', logging: false, scrollX: 0, scrollY: 0};
             if (typeof window.html2canvas === 'function') {
                 try { canvas = await window.html2canvas(clone, renderOptions); }
                 catch (error) { firstError = error; }
@@ -2117,23 +2190,11 @@ window.addEventListener('load', function(){
             }
             if (!canvas || !canvas.width || !canvas.height) throw firstError || new Error('JPG renderer unavailable');
 
-            const blob = await new Promise((resolve, reject) => {
-                try { canvas.toBlob(resolve, 'image/jpeg', 0.96); }
-                catch (error) { reject(error); }
-            });
-            if (!blob || !blob.size) throw new Error('The JPEG image is empty');
-
-            const url = URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = currentDocumentFileBase() + '.jpg';
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 15000);
+            const blob=await sfwCanvasBlob(canvas);
+            await sfwDownloadJpgBlob(blob,currentDocumentFileBase()+'.jpg');
         } catch (error) {
             console.error('Quotation / Invoice image export failed:', error);
-            showCustomAlert('Could not save the current Quotation / Invoice as a JPG image. Please try again.', 'Save Error');
+            showCustomAlert('JPG save failed: '+String(error?.message||'Image renderer error').slice(0,130), 'Save Error');
         } finally {
             host.remove();
         }
@@ -2172,29 +2233,7 @@ window.addEventListener('load', function(){
     }
 
     function printDeliveryOrder() {
-        // Browser Print -> Save as PDF normally suggests the current document title
-        // as the PDF filename. Keep it intact throughout the print dialog.
-        const previousTitle = document.title;
-        document.title = deliveryOrderFileBase();
-        document.body.classList.add('print-do-mode');
-        let finished = false;
-        const restoreAfterPrint = () => {
-            if (finished) return;
-            finished = true;
-            document.title = previousTitle;
-            document.body.classList.remove('print-do-mode');
-            window.removeEventListener('afterprint', restoreAfterPrint);
-        };
-        window.addEventListener('afterprint', restoreAfterPrint);
-        setTimeout(() => {
-            try {
-                window.print();
-            } catch (error) {
-                restoreAfterPrint();
-                console.error('Delivery Order printing failed:', error);
-                showCustomAlert('Could not print the Delivery Order.', 'Print Error');
-            }
-        }, 150);
+        sfwPrintIsolated('do');
     }
 
     async function downloadDoJPG() {
@@ -2207,12 +2246,12 @@ window.addEventListener('load', function(){
             return;
         }
         const host = document.createElement('div');
-        host.style.cssText = 'position:fixed;left:0;top:0;width:210mm;height:148.5mm;z-index:-1;pointer-events:none;background:#fff;';
+        host.style.cssText = 'position:fixed;left:-12000px;top:0;width:297mm;height:210mm;z-index:-1;pointer-events:none;background:#fff;';
         document.body.appendChild(host);
                 // Reuse the identical bundled JPG asset; keep it alongside the EXE/APK/web build.
-                const offlineTemplate = 'image/Delivery%20Sheet.jpg';
+                const offlineTemplate = 'assets/images/Delivery%20Sheet.jpg';
         try {
-            const renderOptions = {scale: 2, useCORS: true, allowTaint: false, backgroundColor: '#ffffff', logging: false, scrollX: 0, scrollY: 0};
+            const renderOptions = {scale: /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? 1.25 : 2, useCORS: true, allowTaint: false, backgroundColor: '#ffffff', logging: false, scrollX: 0, scrollY: 0};
             const pageCanvas = document.createElement('canvas');
             pageCanvas.width = Math.round(210 / 25.4 * 96 * 2);
             pageCanvas.height = Math.round(297 / 25.4 * 96 * 2);
@@ -2223,7 +2262,7 @@ window.addEventListener('load', function(){
                 host.replaceChildren();
                 const sheet = sources[i].cloneNode(true);
                 sheet.querySelectorAll('.do-actions').forEach(node => node.remove());
-                sheet.style.cssText = 'position:relative;left:0;top:0;display:flex;width:210mm;height:148.5mm;min-width:210mm;max-width:210mm;min-height:148.5mm;max-height:148.5mm;margin:0;box-shadow:none;border:0;transform:none;overflow:hidden;background:#fff;padding:0;';
+                sheet.style.cssText = 'position:relative;left:0;top:0;display:flex;width:297mm;height:210mm;min-width:297mm;max-width:297mm;min-height:210mm;max-height:210mm;margin:0;box-shadow:none;border:0;transform:none;zoom:1;overflow:hidden;background:#fff;padding:0;';
                 host.appendChild(sheet);
                 const images = Array.from(sheet.querySelectorAll('.do-image-container img'));
                 await Promise.all(images.map(async img => {
@@ -2247,22 +2286,11 @@ window.addEventListener('load', function(){
                 const bottom = Math.round((pageCanvas.height / 2) * (i + 1));
                 ctx.drawImage(rendered, 0, 0, rendered.width, rendered.height, 0, top, pageCanvas.width, bottom - top);
             }
-            const blob = await new Promise((resolve, reject) => {
-                try { pageCanvas.toBlob(resolve, 'image/jpeg', 0.96); }
-                catch (e) { reject(e); }
-            });
-            if (!blob || !blob.size) throw new Error('The JPEG image is empty');
-            const url = URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = filename;
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 15000);
+            const blob=await sfwCanvasBlob(pageCanvas);
+            await sfwDownloadJpgBlob(blob,filename);
         } catch (error) {
             console.error('Delivery Order image export failed:', error);
-            showCustomAlert('Could not save the complete Delivery Order JPG. Please try again.', 'Save Error');
+            showCustomAlert('D.O. JPG save failed: '+String(error?.message||'Image renderer error').slice(0,130), 'Save Error');
         } finally {
             host.remove();
         }
@@ -2854,7 +2882,7 @@ window.addEventListener('load', function(){
                 const r = entry.querySelector('.i-right') ? entry.querySelector('.i-right').checked : false;
                 const qty = entry.querySelector('.i-qty') ? (parseFloat(entry.querySelector('.i-qty').value) || 0) : 0;
                 const price = entry.querySelector('.i-price') ? (parseFloat(entry.querySelector('.i-price').value) || 0) : 0;
-                let side = l && r ? "Pair" : (l ? '<span style="font-size: 11px; white-11:02 15/09/2026;">L</span> <span style="font-size:8px; inherit;">(01 hand)</span>' : (r ? '<span style="font-size: 11px; white-space: nowrap;">R</span> <span style="font-size:8px; inherit;">(01 hand)</span>' : "-"));
+                let side = l && r ? "Pair" : (l ? '<span style="font-size: 11px; white-space:nowrap;">L</span> <span style="font-size:8px;white-space:nowrap;display:inline;">(01 hand)</span>' : (r ? '<span style="font-size: 11px; white-space: nowrap;">R</span> <span style="font-size:8px;white-space:nowrap;display:inline;">(01 hand)</span>' : "-"));
                 let rowTotal = qty * price;
                 subtotal += rowTotal;
 
@@ -4883,6 +4911,29 @@ Until you confirm, changes remain ONLY in the separate Edit Draft. Save will rep
  }
  html.sfw-mobile-device body.print-do-mode #do-pdf-area-2{top:147mm!important;}
  html.sfw-mobile-device #qrcode-wrap img{display:block!important;max-width:100%!important;max-height:100%!important;}
+}
+</style>
+<style id="sfw-print-unified-a4-r5">
+/* Export and print use the identical full-resolution desktop document structure.
+   Device screen zoom never modifies the printable paper. */
+#sfw-print-host{display:none}
+/* Prevent iOS text autosizing from exploding delivery-overlay captions. */
+#do-modal .do-modal-content, #sfw-print-host .sfw-print-do-sheet{-webkit-text-size-adjust:none!important;text-size-adjust:none!important}
+#do-modal .do-overlay, #sfw-print-host .do-overlay{-webkit-text-size-adjust:none!important;text-size-adjust:none!important}
+#quote-table .col-side, #out-table-body td:nth-child(3){white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}
+@media print{
+ @page{size:A4 portrait;margin:0}
+ html:has(body.sfw-isolated-print),body.sfw-isolated-print{width:210mm!important;height:297mm!important;min-height:0!important;max-height:297mm!important;margin:0!important;padding:0!important;overflow:hidden!important;zoom:1!important;background:white!important}
+ body.sfw-isolated-print>*:not(#sfw-print-host){display:none!important}
+ body.sfw-isolated-print #sfw-print-host{position:fixed!important;left:3.5mm!important;top:4mm!important;width:203mm!important;height:287mm!important;display:block!important;overflow:hidden!important;margin:0!important;padding:0!important;visibility:visible!important;transform:none!important;zoom:1!important;background:#fff!important;z-index:2147483647!important}
+ body.sfw-isolated-print #sfw-print-host *{visibility:visible!important}
+ body.sfw-isolated-print #sfw-print-host .sfw-print-paper{position:relative!important;display:block!important;width:203mm!important;height:287mm!important;overflow:hidden!important;transform:none!important;zoom:1!important;background:white!important}
+ body.sfw-isolated-print #sfw-print-host .sfw-print-do-frame{position:relative!important;display:block!important;width:203mm!important;height:143.5mm!important;overflow:hidden!important;margin:0!important;padding:0!important;break-inside:avoid!important}
+ body.sfw-isolated-print #sfw-print-host .sfw-print-do-sheet{display:flex!important;position:absolute!important;left:0!important;top:0!important;transform:scale(.6835)!important;transform-origin:top left!important;zoom:1!important;border:0!important;box-shadow:none!important}
+ body.sfw-isolated-print #sfw-print-host .sfw-print-quote-sheet{display:flex!important;position:absolute!important;left:0!important;top:0!important;transform:scale(.965)!important;transform-origin:top left!important;zoom:1!important;border:0!important;box-shadow:none!important}
+ body.sfw-isolated-print #sfw-print-host .do-actions{display:none!important}
+ body.sfw-isolated-print #sfw-print-host .do-image-container{width:100%!important;height:100%!important}
+ body.sfw-isolated-print #sfw-print-host .do-image-container img{width:100%!important;height:100%!important}
 }
 </style>
 </body>
